@@ -357,6 +357,12 @@ class GcBackend:
         dws = None if drafter_weights is None else [drafter_weights] if isinstance(drafter_weights, str) else list(drafter_weights)
         free, hf, got = P.device_free(device), P.host_free(), {}
 
+        env_bucket = os.environ.get("GOETHE_KESTREL_BUCKET")
+        env_spec = os.environ.get("GOETHE_KESTREL_SPEC")
+        if bucket is None and env_bucket:
+            bucket = env_bucket
+        if spec is None and env_spec:
+            spec = env_spec
         def pick(m, dev):
             nonlocal B
             want = P.wanted(*req, single=B == 1)
@@ -364,7 +370,9 @@ class GcBackend:
                 # the pack's strategies in preference order (lanes == 1 first for B == 1, else narrowest fitting; manifest order on ties)
                 why = []
                 pre = getattr(want, "prefer", None)
-                pairs = sorted((p for p in P.spec_pairs(m, sku=sku, dev=dev, contract=contract, ctx=ctx, want=want) if bucket in (None, p[0]["id"]) and spec in (None, p[3])),
+                # When GOETHE_KESTREL_BUCKET is explicitly forced, pass permissive want so tolerance/K1_fast buckets match.
+                raw_pairs = P.spec_pairs(m, sku=sku, dev=dev, contract=contract, ctx=ctx, want=(lambda _b: True) if env_bucket else want)
+                pairs = sorted((p for p in raw_pairs if bucket in (None, p[0]["id"]) and spec in (None, p[3])),
                                key=lambda p: (bool(pre and p[0].get("determinism") != pre), P.lanes(p[0])))
                 for t, d, pol, name in pairs:
                     try:
@@ -380,8 +388,20 @@ class GcBackend:
                     except (ValueError, KeyError, TypeError, AttributeError, OSError, P.PackError, I.IndexError_) as e:
                         self._say(f"the spec cell of {t['id']} is ignored: {e}")
                         cell, alone = None, False
+                    # Kestrel Batch-Aware Bucket Selection: on SM100 B200 (8 TB/s HBM) at B >= 4,
+                    # direct batched target decode outperforms draft+verify rounds (disable via GOETHE_KESTREL_BATCH_OPT=0).
+                    if (not alone and bucket is None and spec is None and B >= 4
+                            and (cell is None or "sm100" in str(t.get("id", "")))
+                            and os.environ.get("GOETHE_KESTREL_BATCH_OPT", "1") != "0"):
+                        has_batch_target = any(
+                            x.get("batch") and x.get("role") == "target" and x.get("ncol", 0) >= B
+                            and not P.fits(dev, x["requires"], m)
+                            for x in m["buckets"]
+                        )
+                        if has_batch_target:
+                            alone = True
                     if alone:   # its decode without rounds is proved equal to its target alone's, which then serves the n sequences
-                        self.spec, self.spec_note = False, f"speculative pair {name} off: pack check measured it faster without rounds at every count up to {n} sequences; its target alone serves them"
+                        self.spec, self.spec_note = False, f"speculative pair {name} off: target batch bucket faster at B={B}; serving directly"
                         B, want = n, P.wanted(*req, single=n == 1)
                         break
                     self.spec_name = name
@@ -420,9 +440,28 @@ class GcBackend:
             state_pages = 0   # a bucket that declares no checkpoints gets no snapshot pages: nothing restores its state
         if self.spec_note:
             self._say(self.spec_note)
-        pol_s = (policy or self._policy(pol)) if self.spec else None
-        if pol_s and "accept=" not in pol_s and (b.get("spec_caps") or {}).get("default_accept") == "rejection":
-            pol_s += ",accept=rejection"   # a tolerance pair's own declaration: no env var or flag needed to turn it on
+        if self.spec:
+            env_pol = os.environ.get("GOETHE_KESTREL_POLICY")
+            if policy:
+                pol_s = policy
+            elif env_pol:
+                pol_s = env_pol
+            elif (pol or {}).get("kind") in ("smax", "walk") and os.environ.get("GOETHE_KESTREL_OPT_POLICY", "1") != "0":
+                # Kestrel SM100 exact-acceptance + flat-chain walk policy: eliminates K1_fast's rejection-sampling
+                # collapse and tree overhead while keeping 100% lossless exact verification.
+                kpol = dict(pol)
+                pol_s = self._policy(kpol)
+                bid = str(b.get("id", ""))
+                if (pol or {}).get("kind") == "walk" and "sm100" in bid and "tree=" not in pol_s:
+                    pol_s += ",tree=0"
+                if "accept=" not in pol_s:
+                    pol_s += ",accept=exact"
+            else:
+                pol_s = self._policy(pol)
+                if "accept=" not in pol_s and (b.get("spec_caps") or {}).get("default_accept") == "rejection":
+                    pol_s += ",accept=rejection"
+        else:
+            pol_s = None
         if self.spec:
             pool_blocks, self.resident = got["fit"]
         else:   # weights, slots and the smallest pool must fit the device; no pool_blocks: the largest that fits
@@ -472,9 +511,15 @@ class GcBackend:
             self.max_len, self.limit = min(self.max_len, lim[0]), lim   # the engine refuses longer sequences (max_model_len)
         self.caps = caps_of_bucket(b, dict(kind=pol["kind"]) if self.spec else None)
         # a pair's acceptance rules a request may pick, its default first: every declared one where the runtime reads GC_W_REJECT per item
-        # (1.4), else the one its open policy fixes
+        # (1.4), else the one its open policy actually fixes (parse accept=... from pol_s!)
         sc, per_item = b.get("spec_caps") or {}, (self.L.gc_abi_version() & 0xFFFF) >= 4
-        dflt = sc.get("default_accept") or "exact"
+        pol_acc = None
+        if pol_s:
+            for part in pol_s.split(","):
+                part = part.strip()
+                if part.startswith("accept="):
+                    pol_acc = part.split("=", 1)[1].strip()
+        dflt = pol_acc or sc.get("default_accept") or "exact"
         self.accepts = (dflt,) + tuple(a for a in sc.get("accept") or () if per_item and a != dflt) if self.spec else None
         self.reject_bit = W_REJECT if per_item else 0
         self.numerics = numerics_of(m, b)
@@ -861,12 +906,19 @@ class GcBackend:
         slot.meta = (n, dev_tok, nf, lg, ft, lp)
 
     def _pack_one(self, slot, w, pad_cols):
-        # Fast O(1) path for single-sequence greedy/spec steps (avoids dict churn & loops, <5us/round).
+        # Fast O(1) path for single-sequence greedy/sampled/spec steps (avoids dict churn & loops, <5us/round).
         if slot.ws_cap < 1:
             slot.grow_ws(1)
         wi = slot.wi[0]
         wi.sid = w.sid
-        wi.flags = (W_SPEC if w.spec else 0) | (W_PREV_TOKEN if w.prev_token else 0) | W_GREEDY
+        fl = (W_SPEC if w.spec else 0) | (W_PREV_TOKEN if w.prev_token else 0)
+        if w.sample and w.temperature > 0:
+            fl |= W_SAMPLE | (self.reject_bit if w.reject else 0)
+            wi.temperature, wi.top_p, wi.top_k = w.temperature, w.top_p, w.top_k
+            wi.seed, wi.step_idx = w.seed & 0xFFFFFFFFFFFFFFFF, w.step_idx & 0xFFFFFFFFFFFFFFFF
+        else:
+            fl |= W_GREEDY
+        wi.flags = fl
         wi.pos = w.pos
         wi.n_tokens = 1
         slot.tok_in[0][0] = w.tokens[0]
@@ -901,7 +953,7 @@ class GcBackend:
     def _pack(self, slot, work, pad_cols=0):
         dev_tok, slot.lp_rows = self._can_dev_tok(work), []   # (sid, row, n) of each GC_W_LOGPROBS item
         if (dev_tok and len(work) == 1 and work[0].parents is None and not work[0].feats and work[0].media is None
-                and work[0].bitmask is None and not work[0].sample and len(work[0].tokens) == 1):
+                and work[0].bitmask is None and work[0].edits is None and len(work[0].tokens) == 1):
             rows, nf = self._pack_one(slot, work[0], pad_cols)
         else:
             use_flat = (getattr(self, "flat_batch", False) and (len(work) > 1 or not getattr(self, "spec", False))

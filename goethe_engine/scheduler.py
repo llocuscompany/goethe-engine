@@ -114,9 +114,10 @@ def chunk(s, need, snaps=False, vocab=1 << 30, cap=None):
 
 
 class Scheduler:
-    def __init__(self, cfg, kv: KVManager, drafter=None, spec_round=False, vocab=1 << 30, spec_width=1):
+    def __init__(self, cfg, kv: KVManager, drafter=None, spec_round=False, vocab=1 << 30, spec_width=1, suffix_drafter=None):
         self.cfg, self.kv, self.drafter, self.spec_round, self.vocab = cfg, kv, drafter, spec_round, vocab
         self.spec_width = max(1, spec_width)
+        self.suffix_drafter = suffix_drafter
         self.waiting, self.running = [], []
         self._running_unsorted = False
         self.preemptions = 0
@@ -179,6 +180,14 @@ class Scheduler:
                         self.invalid += 1
                         continue
                     trees[s.sid] = t.fit(cfg.spec_k, s.limit - s.nout - 1)
+        elif self.suffix_drafter is not None and len(running) == 1:
+            s0 = running[0]
+            if (len(s0.tokens) - s0.computed == 1 and s0.nout >= 2 and s0.limit - s0.nout > 1
+                    and s0.grammar is None and s0.gate is None and s0.plp is None
+                    and not s0.forks and not strict(s0) and not s0.params.host_params):
+                draft_toks = self.suffix_drafter.propose(s0, cfg.max_model_len)
+                if draft_toks:
+                    trees = {s0.sid: Tree.chain(draft_toks)}
         snaps, cap = bool(kv.snaps or kv.bsnaps), cfg.long_prefill_token_threshold
         i, empty, spec_round = 0, _EMPTY_TREE, self.spec_round and len(running) not in (cfg.spec_off or ())
         reserve = kv.reserve
@@ -197,7 +206,7 @@ class Scheduler:
                     t = t.cut(budget - need)
                     nt = len(t.tokens)
                 n = budget
-            spec = spec_round and rem == 1 and s.computed + self.spec_width <= cfg.max_model_len
+            spec = spec_round and rem == 1 and not nt and s.computed + self.spec_width <= cfg.max_model_len
             res_n = self.spec_width if spec else n
             while (pairs := reserve(s, s.computed + res_n)) is None:
                 if nt and not strict(s):

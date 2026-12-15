@@ -1,5 +1,6 @@
 """The engine: add_request / abort / step, token level. Sampling, stop rules, grammar masks and speculative
 acceptance live here; scheduling in scheduler.py, KV bookkeeping in kv.py, GPU work behind Backend."""
+import os
 import random
 from collections import deque
 from dataclasses import dataclass, field, replace
@@ -8,6 +9,7 @@ import numpy as np
 
 from .backend import Work
 from .errors import InvalidParameter, UnsupportedParameter
+from .kestrel_suffix import KestrelSuffixDrafter
 from .kv import KVManager
 from .sampling import SamplingParams, allowed_mask, dist, logprobs, mix, sample
 from .scheduler import Config, Item, Scheduler, Sequence, _EMPTY_TREE, strict
@@ -82,7 +84,14 @@ class Engine:
                 at[k], off = range(off, off + n), off + n
             self.cols = np.array([c for k in need for c in at[k]])
         self.kv = KVManager(g.num_blocks, g.block_size, cfg.prefix_cache, pages, bounded)
-        self.sched = Scheduler(cfg, self.kv, drafter, bool(self.width), backend.vocab_size, max(1, self.width))
+        # Kestrel O(1) Adaptive Suffix-Tree Drafter: fires target-only parallel bursts on exact suffix matches
+        # while staying zero-overhead during async-chained device MTP rounds.
+        self._suffix = None
+        if (drafter is None and hasattr(backend, "commit")
+                and os.environ.get("GOETHE_KESTREL_SUFFIX", "1") != "0"):
+            self._suffix = KestrelSuffixDrafter(max_k=28)
+        self.sched = Scheduler(cfg, self.kv, drafter, bool(self.width), backend.vocab_size, max(1, self.width),
+                               suffix_drafter=self._suffix)
         self.inbox, self.live, self.counter = deque(), {}, 0
         self.m = dict(steps=0, prompt_tokens=0, generation_tokens=0, prefix_hit_tokens=0, aborted=0, errors=0,
                       spec_drafted=0, spec_accepted=0, spec_invalid=0, spec_rounds=0)
@@ -216,6 +225,8 @@ class Engine:
             self.backend.release(s.sid)
             if hasattr(self.drafter, "release"):
                 self.drafter.release(s.sid)
+            if self._suffix is not None:
+                self._suffix.release(s.sid)
         w = self._sp.pop(s.sid, None)
         if w:
             self.spec_window.append(tuple(w))
@@ -236,6 +247,8 @@ class Engine:
             self.backend.release(s.sid)
             if hasattr(self.drafter, "release"):
                 self.drafter.release(s.sid)
+            if self._suffix is not None:
+                self._suffix.release(s.sid)
         self._discard.clear()
 
     def _drain_inflight(self):
@@ -305,6 +318,8 @@ class Engine:
         if not (self._async and dev_tok and items) or (self.inbox or self.sched.waiting) and not full or self._discard:
             return False
         if self.drafter is not None or self.feats:
+            return False
+        if self._suffix is not None and len(items) == 1 and self._suffix.has_candidate(items[0].seq):
             return False
         if self.width and not self._spec_chain:   # each item of a chained round takes its own token and position from the device
             return False
@@ -442,6 +457,8 @@ class Engine:
                 self.backend.release(sid)
                 if hasattr(self.drafter, "release"):
                     self.drafter.release(sid)
+                if self._suffix is not None:
+                    self._suffix.release(sid)
         if not items:
             if copies:
                 self._copy(copies)
@@ -525,8 +542,9 @@ class Engine:
         the target's seeded sample (exact) or, for a strict request at a node with children, multi-step speculative
         sampling; the walk follows the child holding it. Then commit the path (rows, recurrent state, KV tree).
         Plain device tokens cost O(items) before stop checks and KV work."""
-        if isinstance(res, list) and feats is None and self.drafter is None:
+        if isinstance(res, list) and feats is None and self.drafter is None and not any(it.tree.tokens for it in items):
             m, kv, out = self.m, self.kv, self._out
+            suf = self._suffix
             for it, toks in zip(items, res):
                 s = it.seq
                 base = s.computed
@@ -539,6 +557,8 @@ class Engine:
                     if c:
                         self._copy(c)
                     continue
+                if suf is not None:
+                    suf.tick_cooldown(s.sid)
                 if not it.spec:
                     t = toks[0]
                     if t < 0:
@@ -679,9 +699,21 @@ class Engine:
         commit = getattr(self.backend, "commit", None)
         for it, _, _, _, pth, _, base, rows in samp:
             s = it.seq
-            self.m["spec_accepted"] += len(pth) - 1
-            if len(it.tree) and not it.spec and commit:
-                commit(s.sid, base, pth)
+            acc = len(pth) - 1
+            self.m["spec_accepted"] += acc
+            if len(it.tree) and not it.spec:
+                if commit:
+                    commit(s.sid, base, pth)
+                if self._suffix is not None:
+                    self._suffix.observe(s.sid, acc, len(it.tree))
+                    w = self._sp.get(s.sid)
+                    if w is None:
+                        self._sp[s.sid] = [1, acc, len(it.tree)]
+                    else:
+                        w[0] += 1
+                        w[1] += acc
+                        w[2] += len(it.tree)
+                    self.m["spec_rounds"] += 1
             s.computed = len(s.tokens) - 1
             r = reason.get(s.sid)
             if r != "error":
